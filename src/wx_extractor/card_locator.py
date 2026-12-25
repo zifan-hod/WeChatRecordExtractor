@@ -11,7 +11,7 @@ from PIL import Image
 from .ocr_engine import OcrEngineWrapper, OcrLine
 from .win_api import (
     WindowInfo,
-    capture_rect,
+    capture_window_client,
     click_at,
     find_chat_record_windows,
     find_wechat_main_window,
@@ -148,7 +148,10 @@ def open_latest_chat_record(
 
     focus_window(main_win.hwnd)
     time.sleep(0.06)
-    shot = capture_rect(main_win.rect)
+    shot = capture_window_client(main_win.hwnd, (0, 0, 0, 0), use_print_window=True)
+    if shot is None:
+        _log("未能捕获微信主窗口画面。")
+        return None
     cards = locate_cards_in_image(
         shot,
         ocr,
@@ -162,7 +165,7 @@ def open_latest_chat_record(
 
     target = cards[0]
     _log(f"已识别卡片「{target.title}」，点击坐标 {target.screen_click_pos} 正在打开...")
-    click_at(target.screen_click_pos[0], target.screen_click_pos[1])
+    click_at(target.screen_click_pos[0], target.screen_click_pos[1], restore_cursor=True)
 
     deadline = time.time() + timeout_sec
     while time.time() < deadline:

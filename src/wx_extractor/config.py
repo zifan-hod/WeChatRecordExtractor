@@ -22,14 +22,16 @@ class AppConfig:
     output_dir: str = ""
     ocr_backend: str = "auto"  # "auto" | "rapidocr" | "winrt"
     hd_image_mode: bool = True  # True: 尝试点击图片并用 Ctrl+C 提取原图；False: 仅高分截图裁剪
-    scroll_clicks: int = 7  # 每次滚动的滚轮刻度数（正整数，内部转为向下负数）
-    scroll_delay_sec: float = 0.22  # 滚动后等待界面稳定的时间
+    scroll_clicks: int = 8  # 每次滚动的滚轮刻度数（正整数，内部转为向下负数）
+    scroll_delay_sec: float = 0.25  # 滚动后等待界面稳定的时间
     max_scroll_pages: int = 120  # 单次最大滚动页数保护，防止异常死循环
     create_zip: bool = True  # 是否自动生成用于云盘上传的 ZIP 压缩包
     create_html: bool = True  # 是否生成便于浏览器阅读/打印 PDF 的离线 HTML
     follow_wechat: bool = True  # 悬浮条是否自动贴合微信主窗口右侧
     topmost: bool = True  # 悬浮条是否保持置顶
-    click_delay_sec: float = 0.30  # 点击图片等待预览窗口打开的超时缓冲
+    click_delay_sec: float = 0.35  # 点击图片等待预览窗口打开的超时缓冲
+    compact_timestamps: bool = True  # 是否折叠连续重复的时间戳（如 2026年12月24日13:29）
+    use_print_window: bool = True  # 使用 PrintWindow 离屏捕获，避免悬浮窗或其它窗口遮挡污染
 
     def resolved_output_dir(self) -> Path:
         """返回最终生效的输出目录路径，并确保目录存在。"""

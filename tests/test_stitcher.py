@@ -11,7 +11,12 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from wx_extractor.extractor import merge_incremental_lines
+from wx_extractor.extractor import (
+    _image_sha256,
+    compute_vertical_scroll_shift,
+    filter_and_compact_lines,
+    merge_incremental_lines,
+)
 from wx_extractor.image_detector import compute_dhash, detect_chat_images, is_duplicate_image
 from wx_extractor.ocr_engine import mask_boxes_for_ocr
 
@@ -33,6 +38,46 @@ class TestMergeIncrementalLines(unittest.TestCase):
         existing = ["A", "B"]
         new_lines = ["C", "D"]
         self.assertEqual(merge_incremental_lines(existing, new_lines), ["C", "D"])
+
+    def test_filter_and_compact_lines_collapses_timestamps(self) -> None:
+        raw = [
+            "群聊的聊天记录",
+            "这本书里前四个单元第二部分4个section",
+            "2026年12月24日13:29",
+            "选2个 (这本书后面有答案的）",
+            "2026年12月24日13:29",
+            "2026",
+            "这四篇里面选一个",
+            "2026年12月24日13:29",
+            "还有这两个翻译选一个",
+        ]
+        cleaned, ts = filter_and_compact_lines(raw, last_timestamp=None, window_title="群聊的聊天记录", compact_timestamps=True)
+        self.assertEqual(ts, "2026年12月24日13:29")
+        self.assertEqual(
+            cleaned,
+            [
+                "这本书里前四个单元第二部分4个section",
+                "2026年12月24日13:29",
+                "选2个 (这本书后面有答案的）",
+                "这四篇里面选一个",
+                "还有这两个翻译选一个",
+            ],
+        )
+
+    def test_vertical_scroll_shift_exact(self) -> None:
+        tall = Image.new("RGB", (400, 900), (245, 245, 245))
+        draw = ImageDraw.Draw(tall)
+        for idx, y in enumerate(range(40, 860, 70)):
+            draw.rectangle((70, y, 320, y + 32), fill=((idx * 37) % 200 + 20, 90, (idx * 53) % 200 + 20))
+        prev_frame = tall.crop((0, 0, 400, 500))
+        curr_frame = tall.crop((0, 180, 400, 680))
+        dy = compute_vertical_scroll_shift(prev_frame, curr_frame)
+        self.assertEqual(dy, 180)
+
+    def test_image_sha256_identical_for_same_content(self) -> None:
+        a = Image.new("RGB", (120, 160), (40, 120, 200))
+        b = Image.new("RGB", (120, 160), (40, 120, 200))
+        self.assertEqual(_image_sha256(a), _image_sha256(b))
 
 
 class TestImageDetectionAndDhash(unittest.TestCase):

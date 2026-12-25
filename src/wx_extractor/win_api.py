@@ -16,6 +16,7 @@ import win32clipboard
 import win32con
 import win32gui
 import win32process
+import win32ui
 from PIL import Image, ImageGrab
 
 # 禁用 PyAutoGUI 角落触发异常与每步隐藏的 100ms 停顿，由业务流程自行精准控制节奏
@@ -239,20 +240,115 @@ def capture_rect(rect: Tuple[int, int, int, int]) -> Image.Image:
     return img.convert("RGB")
 
 
-def click_at(x: int, y: int, move_duration: float = 0.0) -> None:
-    """移动鼠标并单击指定屏幕物理坐标。"""
+def capture_window_client(
+    hwnd: int,
+    crop_offsets: Tuple[int, int, int, int],
+    use_print_window: bool = True,
+) -> Optional[Image.Image]:
+    """优先通过 PrintWindow(PW_RENDERFULLCONTENT) 离屏捕获指定窗口并裁剪掉边框/标题栏。
+
+    优点：即使悬浮窗、任务栏或其他窗口覆盖在目标窗口上方，也不会污染截图内容。
+    若 PrintWindow 失败或返回纯黑/空白，自动降级为屏幕矩形截图。
+    """
+    rect = get_window_rect(hwnd)
+    if rect is None:
+        return None
+    l, t, r, b = rect
+    w, h = r - l, b - t
+    if w <= 20 or h <= 20:
+        return None
+
+    left_pad, top_pad, right_pad, bottom_pad = crop_offsets
+    if use_print_window:
+        hwnd_dc = None
+        mfc_dc = None
+        save_dc = None
+        bmp = None
+        try:
+            hwnd_dc = win32gui.GetWindowDC(hwnd)
+            mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+            save_dc = mfc_dc.CreateCompatibleDC()
+            bmp = win32ui.CreateBitmap()
+            bmp.CreateCompatibleBitmap(mfc_dc, w, h)
+            save_dc.SelectObject(bmp)
+            # PW_RENDERFULLCONTENT = 2，支持 Qt/Chromium/DirectComposition 离屏渲染内容
+            ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
+            if ok:
+                info = bmp.GetInfo()
+                raw = bmp.GetBitmapBits(True)
+                full_im = Image.frombuffer(
+                    "RGB",
+                    (info["bmWidth"], info["bmHeight"]),
+                    raw,
+                    "raw",
+                    "BGRX",
+                    0,
+                    1,
+                )
+                # 确认非全黑无效帧
+                extrema = full_im.convert("L").getextrema()
+                if extrema and extrema[1] > 10:
+                    cx1 = max(0, left_pad)
+                    cy1 = max(0, top_pad)
+                    cx2 = max(cx1 + 10, w - max(0, right_pad))
+                    cy2 = max(cy1 + 10, h - max(0, bottom_pad))
+                    return full_im.crop((cx1, cy1, cx2, cy2))
+        except Exception:
+            pass
+        finally:
+            try:
+                if bmp is not None:
+                    win32gui.DeleteObject(bmp.GetHandle())
+            except Exception:
+                pass
+            try:
+                if save_dc is not None:
+                    save_dc.DeleteDC()
+            except Exception:
+                pass
+            try:
+                if mfc_dc is not None:
+                    mfc_dc.DeleteDC()
+            except Exception:
+                pass
+            try:
+                if hwnd_dc is not None:
+                    win32gui.ReleaseDC(hwnd, hwnd_dc)
+            except Exception:
+                pass
+
+    return capture_rect((l + left_pad, t + top_pad, r - right_pad, b - bottom_pad))
+
+
+def get_cursor_pos() -> Tuple[int, int]:
+    """获取当前鼠标物理屏幕坐标。"""
+    return win32api.GetCursorPos()
+
+
+def set_cursor_pos(x: int, y: int) -> None:
+    """瞬间设置鼠标位置（不带动画）。"""
+    ctypes.windll.user32.SetCursorPos(int(x), int(y))
+
+
+def click_at(x: int, y: int, move_duration: float = 0.0, restore_cursor: bool = False) -> None:
+    """点击指定屏幕物理坐标，可选点击后立刻归还鼠标指针位置。"""
+    prev = get_cursor_pos() if restore_cursor else None
     if move_duration > 0:
         pyautogui.moveTo(x, y, duration=move_duration)
     else:
-        ctypes.windll.user32.SetCursorPos(int(x), int(y))
+        set_cursor_pos(x, y)
     pyautogui.click(x, y)
+    if prev is not None:
+        set_cursor_pos(prev[0], prev[1])
 
 
-def scroll_at(x: int, y: int, clicks_down: int) -> None:
-    """在指定坐标处向下滚动鼠标滚轮（clicks_down 为正数表示向下滚）。"""
-    ctypes.windll.user32.SetCursorPos(int(x), int(y))
-    # PyAutoGUI 中正数向上，负数向下；乘以 120 对应 Windows WHEEL_DELTA
+def scroll_at(x: int, y: int, clicks_down: int, restore_cursor: bool = True) -> None:
+    """在指定坐标处向下滚动鼠标滚轮，并默认立刻归还鼠标原位，避免锁死用户鼠标。"""
+    prev = get_cursor_pos() if restore_cursor else None
+    set_cursor_pos(x, y)
     pyautogui.scroll(-abs(clicks_down) * 120, x=x, y=y)
+    if prev is not None:
+        set_cursor_pos(prev[0], prev[1])
 
 
 def send_ctrl_c() -> None:
@@ -263,6 +359,17 @@ def send_ctrl_c() -> None:
 def send_esc() -> None:
     """发送 Esc 键（用于关闭看图预览窗口）。"""
     pyautogui.press("esc")
+
+
+def close_window_async(hwnd: int) -> None:
+    """向指定窗口发送 WM_CLOSE 消息，仅关闭目标弹窗而不影响其他窗口。"""
+    if win32gui.IsWindow(hwnd):
+        win32api.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+
+
+def is_esc_pressed() -> bool:
+    """检测用户当前是否按下物理 Esc 键。"""
+    return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000)
 
 
 def get_clipboard_seq() -> int:

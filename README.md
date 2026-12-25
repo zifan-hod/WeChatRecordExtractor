@@ -29,9 +29,9 @@
 ## 技术原理（零内存注入、安全合规）
 
 本工具完全通过 Windows 官方公开能力与计算机视觉实现，**不读取微信加密数据库、不进行 DLL 注入或内存破解**：
-- **DPI 感知对齐**：启动时开启 `Per-Monitor v2 DPI Awareness`，确保高分屏下窗口坐标与屏幕截图像素 1:1 精确映射。
-- **窗口与输入自动化**：使用 Win32 API（`EnumWindows` / `GetWindowRect` / `RegisterHotKey`）与模拟滚动/键鼠交互完成自动翻页。
-- **图像识别与哈希去重**：基于 OpenCV 轮廓与底色差提取正文图片框，使用 64 位 `dHash` 汉明距离防止跨屏滚动重复保存。
+- **DPI 感知与离屏捕获**：开启 `Per-Monitor v2 DPI Awareness` 并使用 `PrintWindow (PW_RENDERFULLCONTENT)` 离屏采集目标窗口，即使悬浮条或其他窗口遮挡也不会污染截图或文字。
+- **像素级条带拼接与双重原图去重**：通过 `cv2.matchTemplate` 精确对齐相邻帧垂直位移，仅对新增区域执行遮罩 OCR；提取高清原图后执行像素 `SHA256` 与 `dHash` 双重去重，避免跨屏重复保存。
+- **防鼠标失控与急停保护**：每次键鼠操作后瞬时归还鼠标原位，提取过程中支持随时按 `Esc` / `F8` / `Ctrl+Shift+S` 中止。
 
 ---
 

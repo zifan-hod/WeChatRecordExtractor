@@ -20,6 +20,7 @@ from .exporter import allocate_task_dir, export_extraction_result
 from .extractor import ChatRecordExtractor, ExtractionResult
 from .ocr_engine import OcrEngineWrapper
 from .win_api import (
+    find_chat_record_windows,
     find_wechat_main_window,
     poll_hotkey_messages,
     register_global_hotkey,
@@ -31,8 +32,12 @@ MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 VK_E = 0x45
 VK_X = 0x58
+VK_S = 0x53
+VK_F8 = 0x77
 HOTKEY_OPEN_AND_EXTRACT = 1  # Ctrl + Shift + E
 HOTKEY_EXTRACT_CURRENT = 2   # Ctrl + Shift + X
+HOTKEY_STOP_F8 = 3           # F8 急停
+HOTKEY_STOP_CTRL_S = 4       # Ctrl + Shift + S 急停
 
 
 def _create_tray_icon_image() -> Image.Image:
@@ -73,6 +78,7 @@ class FloatingPluginApp:
 
         self.var_hd = tk.BooleanVar(value=config.hd_image_mode)
         self.var_fast_ocr = tk.BooleanVar(value=config.ocr_backend == "winrt")
+        self.var_compact_ts = tk.BooleanVar(value=config.compact_timestamps)
         self.var_zip = tk.BooleanVar(value=config.create_zip)
         self.var_follow = tk.BooleanVar(value=config.follow_wechat)
         self.var_topmost = tk.BooleanVar(value=config.topmost)
@@ -177,7 +183,7 @@ class FloatingPluginApp:
 
         self.btn_stop = tk.Button(
             row2,
-            text="⏹ 停止",
+            text="⏹ 停止 (F8/Esc)",
             command=self.stop_extraction,
             bg="#7F1D1D",
             fg="#FECACA",
@@ -270,6 +276,7 @@ class FloatingPluginApp:
         for text, var, cmd in [
             ("提取高清原图（取消勾选可提速，直接裁剪）", self.var_hd, self._sync_config),
             ("极速 OCR 模式（Windows 原生，速度快 8 倍）", self.var_fast_ocr, self._sync_config),
+            ("精简重复时间戳（避免每条消息重复日期）", self.var_compact_ts, self._sync_config),
             ("自动生成云盘上传 ZIP 包", self.var_zip, self._sync_config),
             ("悬浮窗自动贴合微信窗口", self.var_follow, self._on_follow_toggle),
             ("始终窗口置顶", self.var_topmost, self._on_topmost_toggle),
@@ -376,6 +383,7 @@ class FloatingPluginApp:
         self.config.hd_image_mode = self.var_hd.get()
         self.config.ocr_backend = "winrt" if self.var_fast_ocr.get() else "auto"
         self.ocr.backend = self.config.ocr_backend
+        self.config.compact_timestamps = self.var_compact_ts.get()
         self.config.create_zip = self.var_zip.get()
         self.config.follow_wechat = self.var_follow.get()
         self.config.topmost = self.var_topmost.get()
@@ -411,6 +419,24 @@ class FloatingPluginApp:
         self.btn_current.configure(state="disabled" if running else "normal")
         self.btn_stop.configure(state="normal" if running else "disabled")
 
+    def _dodge_record_window(self) -> None:
+        """运行提取时将悬浮条主动避让到聊天记录弹窗外侧，防止遮挡原图点击区域。"""
+        wins = find_chat_record_windows()
+        if not wins:
+            return
+        l, t, r, _ = wins[0].rect
+        win_w = max(295, self.root.winfo_width())
+        screen_w = self.root.winfo_screenwidth()
+        # 优先放弹窗右侧，放不下则放弹窗左侧，再放不下放屏幕左上角
+        if r + 12 + win_w <= screen_w:
+            nx = r + 12
+        elif l - win_w - 12 >= 8:
+            nx = l - win_w - 12
+        else:
+            nx = 12
+        ny = max(12, t)
+        self.root.geometry(f"+{nx}+{ny}")
+
     def start_extraction(self, auto_open_card: bool) -> None:
         """在后台线程启动提取任务，避免阻塞 GUI 主循环。"""
         if self._is_running:
@@ -419,7 +445,8 @@ class FloatingPluginApp:
         self._stop_event.clear()
         self.result_bar.pack_forget()
         self._set_running_state(True)
-        self.lbl_status.configure(text="正在扫描并提取聊天记录，请勿移动鼠标...", fg="#FBBF24")
+        self._dodge_record_window()
+        self.lbl_status.configure(text="正在提取...（按 Esc 或 F8 可随时急停）", fg="#FBBF24")
         self._append_log("开始任务：" + ("自动识别卡片并提取" if auto_open_card else "提取当前已打开窗口"))
 
         def _worker() -> None:
@@ -504,6 +531,8 @@ class FloatingPluginApp:
                     self.start_extraction(auto_open_card=True)
                 elif hk_id == HOTKEY_EXTRACT_CURRENT:
                     self.start_extraction(auto_open_card=False)
+                elif hk_id in {HOTKEY_STOP_F8, HOTKEY_STOP_CTRL_S}:
+                    self.stop_extraction()
             elif kind == "show":
                 self.show_window()
             elif kind == "quit":
@@ -511,10 +540,26 @@ class FloatingPluginApp:
                 return
 
         self._snap_tick += 1
-        if not self._is_running and self._snap_tick % 8 == 0:
+        if self._is_running:
+            if self._snap_tick % 4 == 0:
+                self._dodge_if_overlapping()
+        elif self._snap_tick % 8 == 0:
             self._snap_to_wechat(force=False)
 
         self.root.after(120, self._poll_ui_queue)
+
+    def _dodge_if_overlapping(self) -> None:
+        """若运行期间新弹出的聊天记录窗与悬浮条矩形重叠，立刻移开避免点击原图时误触。"""
+        wins = find_chat_record_windows()
+        if not wins:
+            return
+        rl, rt, rr, rb = wins[0].rect
+        fx1 = self.root.winfo_x()
+        fy1 = self.root.winfo_y()
+        fx2 = fx1 + max(295, self.root.winfo_width())
+        fy2 = fy1 + max(120, self.root.winfo_height())
+        if not (fx2 <= rl or fx1 >= rr or fy2 <= rt or fy1 >= rb):
+            self._dodge_record_window()
 
     def _open_path(self, path: Optional[Path]) -> None:
         if path and path.exists():
@@ -539,20 +584,28 @@ class FloatingPluginApp:
         def _loop() -> None:
             ok1 = register_global_hotkey(HOTKEY_OPEN_AND_EXTRACT, MOD_CONTROL | MOD_SHIFT, VK_E)
             ok2 = register_global_hotkey(HOTKEY_EXTRACT_CURRENT, MOD_CONTROL | MOD_SHIFT, VK_X)
+            ok3 = register_global_hotkey(HOTKEY_STOP_F8, 0, VK_F8)
+            ok4 = register_global_hotkey(HOTKEY_STOP_CTRL_S, MOD_CONTROL | MOD_SHIFT, VK_S)
             if ok1:
                 self._ui_queue.put(("log", "全局热键已就绪：Ctrl+Shift+E 打开并提取"))
             if ok2:
                 self._ui_queue.put(("log", "全局热键已就绪：Ctrl+Shift+X 提取当前窗口"))
+            if ok3 or ok4:
+                self._ui_queue.put(("log", "急停热键已就绪：Esc / F8 / Ctrl+Shift+S"))
             try:
                 while not self._hotkey_stop.is_set():
                     for hk_id in poll_hotkey_messages():
                         self._ui_queue.put(("hotkey", hk_id))
-                    time.sleep(0.05)
+                    time.sleep(0.04)
             finally:
                 if ok1:
                     unregister_global_hotkey(HOTKEY_OPEN_AND_EXTRACT)
                 if ok2:
                     unregister_global_hotkey(HOTKEY_EXTRACT_CURRENT)
+                if ok3:
+                    unregister_global_hotkey(HOTKEY_STOP_F8)
+                if ok4:
+                    unregister_global_hotkey(HOTKEY_STOP_CTRL_S)
 
         self._hotkey_thread = threading.Thread(target=_loop, daemon=True, name="hotkey-pump")
         self._hotkey_thread.start()
