@@ -18,10 +18,11 @@ import win32gui
 import win32process
 from PIL import Image, ImageGrab
 
-# 禁用 PyAutoGUI 角落触发异常（用户在操作时我们自行通过停止标志控制）
+# 禁用 PyAutoGUI 角落触发异常与每步隐藏的 100ms 停顿，由业务流程自行精准控制节奏
 pyautogui.FAILSAFE = False
+pyautogui.PAUSE = 0.0
 
-WECHAT_PROCESS_NAMES = {"weixin.exe", "wechat.exe"}
+WECHAT_PROCESS_NAMES = {"weixin.exe", "wechat.exe", "wechatappex.exe"}
 WECHAT_MAIN_TITLES = {"微信", "WeChat"}
 
 
@@ -149,11 +150,51 @@ def find_chat_record_windows() -> List[WindowInfo]:
     ]
 
 
+def find_new_windows_by_pid(
+    target_pids: set[int],
+    exclude_hwnds: set[int],
+    min_size: int = 160,
+) -> List[int]:
+    """极速枚举属于指定 PID 集合的新弹出可见窗口（纯 Win32 整数比对，避免 psutil 开销）。"""
+    found: List[int] = []
+
+    def _cb(hwnd: int, _: object) -> None:
+        if hwnd in exclude_hwnds or not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            return
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if pid not in target_pids:
+            return
+        try:
+            rect = win32gui.GetWindowRect(hwnd)
+        except Exception:
+            return
+        if (rect[2] - rect[0]) >= min_size and (rect[3] - rect[1]) >= min_size:
+            found.append(hwnd)
+
+    win32gui.EnumWindows(_cb, None)
+    return found
+
+
+def get_wechat_pids() -> set[int]:
+    """获取当前所有微信相关进程 PID 集合。"""
+    pids: set[int] = set()
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name in WECHAT_PROCESS_NAMES:
+                pids.add(int(proc.info["pid"]))
+        except Exception:
+            continue
+    return pids
+
+
 def focus_window(hwnd: int) -> bool:
-    """安全将目标窗口恢复并置顶激活。"""
+    """安全将目标窗口恢复并置顶激活（若已在前台则零等待直接返回）。"""
     if not win32gui.IsWindow(hwnd):
         return False
     try:
+        if win32gui.GetForegroundWindow() == hwnd and not win32gui.IsIconic(hwnd):
+            return True
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         # 通过 AttachThreadInput 提高 SetForegroundWindow 成功率
@@ -176,7 +217,7 @@ def focus_window(hwnd: int) -> bool:
                     win32process.AttachThreadInput(cur_tid, fg_tid, False)
                 except Exception:
                     pass
-        time.sleep(0.12)
+        time.sleep(0.06)
         return True
     except Exception:
         return False
@@ -198,15 +239,18 @@ def capture_rect(rect: Tuple[int, int, int, int]) -> Image.Image:
     return img.convert("RGB")
 
 
-def click_at(x: int, y: int, move_duration: float = 0.05) -> None:
+def click_at(x: int, y: int, move_duration: float = 0.0) -> None:
     """移动鼠标并单击指定屏幕物理坐标。"""
-    pyautogui.moveTo(x, y, duration=move_duration)
+    if move_duration > 0:
+        pyautogui.moveTo(x, y, duration=move_duration)
+    else:
+        ctypes.windll.user32.SetCursorPos(int(x), int(y))
     pyautogui.click(x, y)
 
 
 def scroll_at(x: int, y: int, clicks_down: int) -> None:
     """在指定坐标处向下滚动鼠标滚轮（clicks_down 为正数表示向下滚）。"""
-    pyautogui.moveTo(x, y, duration=0.02)
+    ctypes.windll.user32.SetCursorPos(int(x), int(y))
     # PyAutoGUI 中正数向上，负数向下；乘以 120 对应 Windows WHEEL_DELTA
     pyautogui.scroll(-abs(clicks_down) * 120, x=x, y=y)
 

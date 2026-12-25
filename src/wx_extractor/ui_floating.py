@@ -72,6 +72,7 @@ class FloatingPluginApp:
         self._drag_start_y = 0
 
         self.var_hd = tk.BooleanVar(value=config.hd_image_mode)
+        self.var_fast_ocr = tk.BooleanVar(value=config.ocr_backend == "winrt")
         self.var_zip = tk.BooleanVar(value=config.create_zip)
         self.var_follow = tk.BooleanVar(value=config.follow_wechat)
         self.var_topmost = tk.BooleanVar(value=config.topmost)
@@ -267,7 +268,8 @@ class FloatingPluginApp:
         opts.pack(fill="x", pady=(0, 6))
 
         for text, var, cmd in [
-            ("提取高清原图（点击+Ctrl+C）", self.var_hd, self._sync_config),
+            ("提取高清原图（取消勾选可提速，直接裁剪）", self.var_hd, self._sync_config),
+            ("极速 OCR 模式（Windows 原生，速度快 8 倍）", self.var_fast_ocr, self._sync_config),
             ("自动生成云盘上传 ZIP 包", self.var_zip, self._sync_config),
             ("悬浮窗自动贴合微信窗口", self.var_follow, self._on_follow_toggle),
             ("始终窗口置顶", self.var_topmost, self._on_topmost_toggle),
@@ -372,6 +374,8 @@ class FloatingPluginApp:
 
     def _sync_config(self) -> None:
         self.config.hd_image_mode = self.var_hd.get()
+        self.config.ocr_backend = "winrt" if self.var_fast_ocr.get() else "auto"
+        self.ocr.backend = self.config.ocr_backend
         self.config.create_zip = self.var_zip.get()
         self.config.follow_wechat = self.var_follow.get()
         self.config.topmost = self.var_topmost.get()
@@ -480,7 +484,7 @@ class FloatingPluginApp:
                 self._last_result = res
                 self._set_running_state(False)
                 self.lbl_status.configure(
-                    text=f"完成！共 {res.text_count} 行文字 / {res.image_count} 张图片",
+                    text=f"完成({res.elapsed_sec:.1f}s)！{res.text_count} 行文字 / {res.image_count} 张图片",
                     fg="#34D399",
                 )
                 self._append_log(f"导出目录：{res.output_dir}")

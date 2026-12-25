@@ -44,6 +44,7 @@ def export_extraction_result(result: ExtractionResult, config: AppConfig) -> Ext
         f"# {result.title}",
         "",
         f"- **提取时间**：{now_str}",
+        f"- **耗时**：{result.elapsed_sec:.1f} 秒" if result.elapsed_sec > 0 else "- **耗时**：--",
         f"- **文字行数**：{result.text_count}",
         f"- **图片数量**：{result.image_count}",
         f"- **滚动页数**：{result.pages_scrolled}",

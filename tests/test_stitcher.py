@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from wx_extractor.extractor import merge_incremental_lines
 from wx_extractor.image_detector import compute_dhash, detect_chat_images, is_duplicate_image
+from wx_extractor.ocr_engine import mask_boxes_for_ocr
 
 
 class TestMergeIncrementalLines(unittest.TestCase):
@@ -69,6 +70,22 @@ class TestImageDetectionAndDhash(unittest.TestCase):
         self.assertGreaterEqual(bx1, 75)
         self.assertGreaterEqual(bx2 - bx1, 250)
         self.assertGreaterEqual(by2 - by1, 200)
+
+    def test_detect_chat_images_skips_flat_text_card(self) -> None:
+        canvas = Image.new("RGB", (560, 620), (240, 240, 240))
+        draw = ImageDraw.Draw(canvas)
+        # 模拟纯白单色文本卡片（占满单一白底，不应被误判为图片）
+        draw.rectangle((85, 80, 385, 220), fill=(255, 255, 255))
+        draw.text((100, 100), "Title Line", fill=(30, 30, 30))
+        boxes = detect_chat_images(canvas)
+        self.assertEqual(boxes, [])
+
+    def test_mask_boxes_for_ocr_fills_background(self) -> None:
+        canvas = Image.new("RGB", (300, 200), (245, 245, 245))
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle((40, 40, 160, 140), fill=(20, 120, 220))
+        masked = mask_boxes_for_ocr(canvas, [(40, 40, 160, 140)])
+        self.assertEqual(masked.getpixel((100, 90)), (245, 245, 245))
 
 
 if __name__ == "__main__":

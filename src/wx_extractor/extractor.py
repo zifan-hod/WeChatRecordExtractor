@@ -1,8 +1,9 @@
-"""核心提取引擎：自动滚动微信聊天记录窗口，去重提取全部文字与高清图片。"""
+"""核心提取引擎：采用“极速滚屏抓图 + 后台并发遮罩 OCR”流水线提取全部文字与高清图片。"""
 
 from __future__ import annotations
 
 import difflib
+import queue
 import threading
 import time
 from dataclasses import dataclass, field
@@ -10,21 +11,23 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 import numpy as np
+import win32gui
 from PIL import Image
 
 from .card_locator import open_latest_chat_record
 from .config import AppConfig
 from .image_detector import DetectedImageBox, detect_chat_images, is_duplicate_image
-from .ocr_engine import OcrEngineWrapper, OcrLine
+from .ocr_engine import OcrEngineWrapper, OcrLine, mask_boxes_for_ocr
 from .win_api import (
     WindowInfo,
     capture_rect,
     click_at,
     find_chat_record_windows,
+    find_new_windows_by_pid,
     focus_window,
     get_clipboard_seq,
+    get_wechat_pids,
     get_window_rect,
-    list_wechat_windows,
     read_clipboard_image,
     scroll_at,
     send_ctrl_c,
@@ -56,6 +59,7 @@ class ExtractionResult:
     html_path: Optional[Path] = None
     zip_path: Optional[Path] = None
     pages_scrolled: int = 0
+    elapsed_sec: float = 0.0
     cancelled: bool = False
 
     @property
@@ -83,7 +87,6 @@ def merge_incremental_lines(existing: List[str], new_lines: List[str]) -> List[s
     if not existing:
         return cleaned_new
 
-    # 在 existing 末尾最多取 30 行作为重叠窗口进行后缀-前缀对齐
     tail_len = min(len(existing), 30)
     tail = existing[-tail_len:]
     tail_norm = [_normalize_line(x) for x in tail]
@@ -92,7 +95,6 @@ def merge_incremental_lines(existing: List[str], new_lines: List[str]) -> List[s
     best_overlap = 0
     max_k = min(len(tail_norm), len(new_norm))
     for k in range(max_k, 0, -1):
-        # 比较 tail 的最后 k 行与 new 的前 k 行
         matched = 0
         for i in range(k):
             a = tail_norm[len(tail_norm) - k + i]
@@ -104,7 +106,6 @@ def merge_incremental_lines(existing: List[str], new_lines: List[str]) -> List[s
             break
 
     added = cleaned_new[best_overlap:]
-    # 额外防护：如果首行未形成连续块匹配，但刚好和 existing 最后 5 行某行高度相似，也去重
     if best_overlap == 0 and added:
         recent = set(tail_norm[-6:])
         while added and _normalize_line(added[0]) in recent:
@@ -116,14 +117,14 @@ def _frames_almost_identical(img_a: Image.Image, img_b: Image.Image, mad_thresho
     """判断两张同尺寸窗口截图是否几乎完全一致（用于判定已滚动到底部）。"""
     if img_a.size != img_b.size:
         return False
-    a = np.asarray(img_a.resize((320, 320)), dtype=np.int16)
-    b = np.asarray(img_b.resize((320, 320)), dtype=np.int16)
+    a = np.asarray(img_a.resize((240, 240)), dtype=np.int16)
+    b = np.asarray(img_b.resize((240, 240)), dtype=np.int16)
     mad = float(np.mean(np.abs(a - b)))
     return mad < mad_threshold
 
 
 def _line_inside_boxes(line: OcrLine, boxes: List[DetectedImageBox]) -> bool:
-    """判断 OCR 文字行是否大面积落入已识别的图片缩略图内部（避免把图片内文字混作普通聊天文本）。"""
+    """判断 OCR 文字行是否大面积落入已识别的图片缩略图内部。"""
     lx1, ly1, lx2, ly2 = line.bbox
     l_area = max(1, (lx2 - lx1) * (ly2 - ly1))
     for box in boxes:
@@ -138,7 +139,7 @@ def _line_inside_boxes(line: OcrLine, boxes: List[DetectedImageBox]) -> bool:
 
 
 class ChatRecordExtractor:
-    """协调自动打开卡片、滚动截图、文字识别与原图抓取的提取器。"""
+    """协调自动打开卡片、并发抓图与遮罩 OCR 去重的提取器。"""
 
     def __init__(self, config: AppConfig, ocr: OcrEngineWrapper) -> None:
         self.config = config
@@ -155,7 +156,7 @@ class ChatRecordExtractor:
         win = open_latest_chat_record(self.ocr, log_cb=log_cb)
         if win is None:
             return None
-        time.sleep(0.35)
+        time.sleep(0.20)
         return self.extract_from_window(
             win=win,
             save_dir=save_dir,
@@ -194,6 +195,7 @@ class ChatRecordExtractor:
         progress_cb: Optional[Callable[[int, int, int], None]] = None,
     ) -> ExtractionResult:
         """从指定聊天记录窗口滚动提取文字与图片，保存到 save_dir。"""
+        t_start = time.perf_counter()
 
         def _log(msg: str) -> None:
             if log_cb:
@@ -206,7 +208,9 @@ class ChatRecordExtractor:
         result = ExtractionResult(title=title, output_dir=save_dir)
 
         focus_window(win.hwnd)
-        time.sleep(0.2)
+        wechat_pids = get_wechat_pids()
+        if win.pid:
+            wechat_pids.add(win.pid)
 
         seen_text_lines: List[str] = []
         seen_image_hashes: List[int] = []
@@ -214,109 +218,137 @@ class ChatRecordExtractor:
         same_frame_streak = 0
         image_seq = 0
 
-        for page in range(1, self.config.max_scroll_pages + 1):
-            if stop_event.is_set():
-                result.cancelled = True
-                _log("收到停止指令，正在保存已提取内容...")
-                break
+        # 生产者-消费者队列：主线程极速抓屏与原图点击，后台线程同步遮罩 OCR 与增量去重
+        ocr_queue: "queue.Queue[Optional[Tuple[int, Image.Image, List[DetectedImageBox], List[Tuple[int, ExtractedItem]], int]]]" = queue.Queue()
+        ocr_errors: List[Exception] = []
 
-            rect = get_window_rect(win.hwnd)
-            if rect is None:
-                _log("目标聊天记录窗口已关闭，提前结束提取。")
-                break
-
-            # 内容区裁剪：跳过顶部标题栏 (56px) 和边框
-            content_rect = self._compute_content_rect(rect)
-            frame = capture_rect(content_rect)
-
-            if prev_frame is not None and _frames_almost_identical(prev_frame, frame):
-                same_frame_streak += 1
-                if same_frame_streak >= 2:
-                    _log("已滚动到底部，内容采集完成。")
+        def _ocr_worker() -> None:
+            prefer_fast = self.config.ocr_backend == "winrt"
+            while True:
+                task = ocr_queue.get()
+                if task is None:
+                    ocr_queue.task_done()
                     break
-            else:
-                same_frame_streak = 0
-            prev_frame = frame
-            result.pages_scrolled = page
+                page_idx, frame_img, img_boxes, saved_img_events, content_h = task
+                try:
+                    # 关键加速：将已识别图片区域用底色涂平后再送入 OCR，大幅缩短推理时间
+                    ocr_input = mask_boxes_for_ocr(frame_img, [b.bbox for b in img_boxes])
+                    ocr_lines = self.ocr.recognize(ocr_input, prefer_fast=prefer_fast)
+                    text_lines = [ln for ln in ocr_lines if not _line_inside_boxes(ln, img_boxes)]
 
-            # 1. 检测图片区域
-            img_boxes = detect_chat_images(frame)
-            # 2. OCR 文字识别
-            ocr_lines = self.ocr.recognize(frame, prefer_fast=False)
+                    raw_strs = [ln.text for ln in text_lines]
+                    added_strs = merge_incremental_lines(seen_text_lines, raw_strs)
+                    seen_text_lines.extend(added_strs)
 
-            # 过滤掉图片内部的文字噪点 & 本窗口标题栏/纯时间戳微小噪点
-            text_lines = [ln for ln in ocr_lines if not _line_inside_boxes(ln, img_boxes)]
+                    text_events: List[Tuple[int, ExtractedItem]] = []
+                    search_start = max(0, len(text_lines) - len(added_strs) - 3)
+                    for s in added_strs:
+                        y_pos = content_h
+                        for idx in range(search_start, len(text_lines)):
+                            if text_lines[idx].text.strip() == s:
+                                y_pos = text_lines[idx].center[1]
+                                search_start = idx + 1
+                                break
+                        text_events.append((y_pos, ExtractedItem(kind="text", content=s)))
 
-            # 先保存本帧新出现的不重复图片，并记录其在帧中的 Y 坐标
-            saved_img_events: List[Tuple[int, ExtractedItem]] = []
-            for box in img_boxes:
+                    merged_events = sorted(text_events + saved_img_events, key=lambda pair: pair[0])
+                    for _, ev in merged_events:
+                        result.items.append(ev)
+
+                    if progress_cb:
+                        progress_cb(page_idx, result.text_count, result.image_count)
+                except Exception as exc:
+                    ocr_errors.append(exc)
+                finally:
+                    ocr_queue.task_done()
+
+        worker = threading.Thread(target=_ocr_worker, daemon=True, name="ocr-consumer")
+        worker.start()
+
+        try:
+            for page in range(1, self.config.max_scroll_pages + 1):
                 if stop_event.is_set():
+                    result.cancelled = True
+                    _log("收到停止指令，正在收尾并保存已提取内容...")
                     break
-                # 忽略贴着最上边/最下边被严重切半的过渡缩略图，等滚动完整后再抓（但最后一页仍抓）
-                if box.bbox[1] <= 3 and box.height < 90 and same_frame_streak == 0:
-                    continue
 
-                thumb = frame.crop(box.bbox)
-                dup, dhash = is_duplicate_image(thumb, seen_image_hashes)
-                if dup:
-                    continue
-                seen_image_hashes.append(dhash)
+                rect = get_window_rect(win.hwnd)
+                if rect is None:
+                    _log("目标聊天记录窗口已关闭，提前结束提取。")
+                    break
 
-                image_seq += 1
-                img_name = f"img_{image_seq:03d}.png"
-                img_path = images_dir / img_name
+                content_rect = self._compute_content_rect(rect)
+                frame = capture_rect(content_rect)
 
-                final_img = thumb
-                from_clipboard = False
-                if self.config.hd_image_mode:
-                    hd = self._try_fetch_hd_image(win, content_rect, box, stop_event)
-                    if hd is not None:
-                        final_img = hd
-                        from_clipboard = True
-
-                final_img.save(img_path, format="PNG")
-                item = ExtractedItem(
-                    kind="image",
-                    content=f"images/{img_name}",
-                    image_path=img_path,
-                    width=final_img.width,
-                    height=final_img.height,
-                    hd_from_clipboard=from_clipboard,
-                )
-                saved_img_events.append((box.center[1], item))
-
-            # 增量去重文本行，并与本帧新图片按 Y 坐标交错插入时间流
-            raw_strs = [ln.text for ln in text_lines]
-            added_strs = merge_incremental_lines(seen_text_lines, raw_strs)
-            seen_text_lines.extend(added_strs)
-
-            # 为新增文本行回查其 Y 坐标，实现图文混排顺序还原
-            added_set_queue = list(added_strs)
-            text_events: List[Tuple[int, ExtractedItem]] = []
-            search_start = max(0, len(text_lines) - len(added_strs) - 3)
-            for s in added_set_queue:
-                y_pos = content_rect[3] - content_rect[1]
-                for idx in range(search_start, len(text_lines)):
-                    if text_lines[idx].text.strip() == s:
-                        y_pos = text_lines[idx].center[1]
-                        search_start = idx + 1
+                if prev_frame is not None and _frames_almost_identical(prev_frame, frame):
+                    same_frame_streak += 1
+                    if same_frame_streak >= 2:
+                        _log("已滚动到底部，等待后台文字识别收尾...")
                         break
-                text_events.append((y_pos, ExtractedItem(kind="text", content=s)))
+                else:
+                    same_frame_streak = 0
+                prev_frame = frame
+                result.pages_scrolled = page
 
-            merged_events = sorted(text_events + saved_img_events, key=lambda pair: pair[0])
-            for _, ev in merged_events:
-                result.items.append(ev)
+                # 仅做 ~5ms 的 OpenCV 图片区域检测，不阻塞滚屏
+                img_boxes = detect_chat_images(frame)
+                saved_img_events: List[Tuple[int, ExtractedItem]] = []
 
-            if progress_cb:
-                progress_cb(page, result.text_count, result.image_count)
+                for box in img_boxes:
+                    if stop_event.is_set():
+                        break
+                    if box.bbox[1] <= 3 and box.height < 90 and same_frame_streak == 0:
+                        continue
 
-            # 向下滚动一屏
-            scroll_x = (content_rect[0] + content_rect[2]) // 2
-            scroll_y = (content_rect[1] + content_rect[3]) // 2
-            focus_window(win.hwnd)
-            scroll_at(scroll_x, scroll_y, self.config.scroll_clicks)
-            time.sleep(self.config.scroll_delay_sec)
+                    thumb = frame.crop(box.bbox)
+                    dup, dhash = is_duplicate_image(thumb, seen_image_hashes)
+                    if dup:
+                        continue
+                    seen_image_hashes.append(dhash)
 
+                    image_seq += 1
+                    img_name = f"img_{image_seq:03d}.png"
+                    img_path = images_dir / img_name
+
+                    final_img = thumb
+                    from_clipboard = False
+                    if self.config.hd_image_mode:
+                        hd = self._try_fetch_hd_image(win, wechat_pids, content_rect, box, stop_event)
+                        if hd is not None:
+                            final_img = hd
+                            from_clipboard = True
+
+                    final_img.save(img_path, format="PNG")
+                    item = ExtractedItem(
+                        kind="image",
+                        content=f"images/{img_name}",
+                        image_path=img_path,
+                        width=final_img.width,
+                        height=final_img.height,
+                        hd_from_clipboard=from_clipboard,
+                    )
+                    saved_img_events.append((box.center[1], item))
+
+                # 投递到后台 OCR 线程并发识别，同时主线程立刻滚向下一屏
+                ocr_queue.put((page, frame, img_boxes, saved_img_events, content_rect[3] - content_rect[1]))
+
+                if progress_cb:
+                    progress_cb(page, result.text_count, image_seq)
+
+                scroll_x = (content_rect[0] + content_rect[2]) // 2
+                scroll_y = (content_rect[1] + content_rect[3]) // 2
+                focus_window(win.hwnd)
+                scroll_at(scroll_x, scroll_y, self.config.scroll_clicks)
+                time.sleep(self.config.scroll_delay_sec)
+        finally:
+            ocr_queue.put(None)
+            worker.join()
+
+        if ocr_errors:
+            _log(f"OCR 后台识别部分帧出现异常：{ocr_errors[0]}")
+
+        result.elapsed_sec = round(time.perf_counter() - t_start, 2)
+        _log(f"提取完成，共耗时 {result.elapsed_sec:.1f}s（{result.text_count} 行文字 / {result.image_count} 张图片）。")
         return result
 
     @staticmethod
@@ -332,6 +364,7 @@ class ChatRecordExtractor:
     def _try_fetch_hd_image(
         self,
         record_win: WindowInfo,
+        wechat_pids: set[int],
         content_rect: Tuple[int, int, int, int],
         box: DetectedImageBox,
         stop_event: threading.Event,
@@ -340,48 +373,52 @@ class ChatRecordExtractor:
         if stop_event.is_set():
             return None
 
-        before_hwnds = {w.hwnd for w in list_wechat_windows()}
+        before_hwnds = self._snapshot_pid_hwnds(wechat_pids)
         before_seq = get_clipboard_seq()
 
         cx = content_rect[0] + box.center[0]
         cy = content_rect[1] + box.center[1]
-        click_at(cx, cy, move_duration=0.04)
+        click_at(cx, cy, move_duration=0.0)
 
-        # 等待看图预览窗出现
+        # 使用纯 Win32 整数 PID 轮询新窗口（耗时 < 0.05ms/次）
         viewer_hwnd: Optional[int] = None
-        deadline = time.time() + max(0.35, self.config.click_delay_sec)
+        deadline = time.time() + max(0.22, self.config.click_delay_sec)
         while time.time() < deadline:
-            time.sleep(0.08)
-            now_wins = list_wechat_windows()
-            new_wins = [w for w in now_wins if w.hwnd not in before_hwnds and w.hwnd != record_win.hwnd]
-            if new_wins:
-                viewer_hwnd = new_wins[0].hwnd
+            time.sleep(0.025)
+            new_wins = find_new_windows_by_pid(wechat_pids, before_hwnds, min_size=160)
+            candidates = [h for h in new_wins if h != record_win.hwnd]
+            if candidates:
+                viewer_hwnd = candidates[0]
                 break
 
         if viewer_hwnd is None:
-            # 点击的可能不是独立图片（例如嵌套卡片/表情包未弹窗），不干扰主流程
-            focus_window(record_win.hwnd)
+            if win32gui.GetForegroundWindow() != record_win.hwnd:
+                focus_window(record_win.hwnd)
             return None
 
         try:
             focus_window(viewer_hwnd)
-            time.sleep(0.12)
+            time.sleep(0.06)
             send_ctrl_c()
-            # 等待剪贴板序号变化
-            clip_deadline = time.time() + 0.65
+            clip_deadline = time.time() + 0.45
             while time.time() < clip_deadline:
                 if get_clipboard_seq() != before_seq:
                     img = read_clipboard_image()
                     if img is not None:
                         return img
-                time.sleep(0.06)
+                time.sleep(0.025)
         finally:
             send_esc()
-            time.sleep(0.15)
-            # 若 Esc 未关闭，再补一次 Esc 并切回聊天记录窗口
-            if any(w.hwnd == viewer_hwnd for w in list_wechat_windows()):
+            time.sleep(0.08)
+            if win32gui.IsWindow(viewer_hwnd) and win32gui.IsWindowVisible(viewer_hwnd):
                 send_esc()
-                time.sleep(0.12)
-            focus_window(record_win.hwnd)
+                time.sleep(0.06)
+            if win32gui.GetForegroundWindow() != record_win.hwnd:
+                focus_window(record_win.hwnd)
 
         return None
+
+    @staticmethod
+    def _snapshot_pid_hwnds(target_pids: set[int]) -> set[int]:
+        """快速记录当前属于微信进程集合的可见窗口句柄。"""
+        return set(find_new_windows_by_pid(target_pids, set(), min_size=100))

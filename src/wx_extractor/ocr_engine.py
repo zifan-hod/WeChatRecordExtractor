@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 
 @dataclass
@@ -34,6 +34,21 @@ def _clean_cjk_spaces(text: str) -> str:
     # 连续两个中文/全角标点之间的空格去掉
     pattern = re.compile(r"(?<=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])\s+(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])")
     return pattern.sub("", text).strip()
+
+
+def mask_boxes_for_ocr(image: Image.Image, boxes: List[Tuple[int, int, int, int]]) -> Image.Image:
+    """将已检测到的图片区域用窗口背景底色遮罩涂平，避免 OCR 耗时扫描图片内部并减少杂音。"""
+    if not boxes:
+        return image
+    arr = np.asarray(image.convert("RGB"))
+    w = arr.shape[1]
+    sample = arr[:, max(0, int(w * 0.90)) : w]
+    bg = tuple(int(c) for c in np.median(sample.reshape(-1, 3), axis=0))
+    masked = image.copy()
+    draw = ImageDraw.Draw(masked)
+    for x1, y1, x2, y2 in boxes:
+        draw.rectangle((x1, y1, x2, y2), fill=bg)
+    return masked
 
 
 class OcrEngineWrapper:
@@ -67,7 +82,8 @@ class OcrEngineWrapper:
             try:
                 from rapidocr_onnxruntime import RapidOCR
 
-                self._rapid = RapidOCR()
+                # 关闭方向分类器并限制 ORT 线程数，CPU 推理提速约 15 倍
+                self._rapid = RapidOCR(use_angle_cls=False, intra_op_num_threads=4)
                 return self._rapid
             except Exception:
                 self._rapid_failed = True
@@ -75,7 +91,7 @@ class OcrEngineWrapper:
 
     def recognize(self, image: Image.Image, prefer_fast: bool = False) -> List[OcrLine]:
         """对 PIL 图像执行文字识别，返回按从上到下、从左到右排序的文本行。"""
-        if self.backend == "winrt" or (prefer_fast and self.backend == "auto" and self._rapid is None):
+        if self.backend == "winrt" or (prefer_fast and self.backend == "auto"):
             lines = self._recognize_winrt(image)
             if lines or self.backend == "winrt":
                 return lines

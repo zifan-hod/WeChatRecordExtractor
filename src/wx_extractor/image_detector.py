@@ -1,4 +1,4 @@
-"""图像检测与感知哈希去重模块：从聊天记录窗口截图中识别图片区域并避免重复保存。"""
+"""图像检测与感知哈希去重模块：从聊天记录窗口截图中精确识别图片区域，过滤纯文字与 UI 气泡卡片。"""
 
 from __future__ import annotations
 
@@ -55,10 +55,19 @@ def is_duplicate_image(candidate: Image.Image, known_hashes: List[int], max_dist
 
 
 def _estimate_bg_color(bgr: np.ndarray) -> np.ndarray:
-    """采样右侧留白与边缘中位色作为窗口背景底色（兼容浅色/深色模式）。"""
-    h, w, _ = bgr.shape
+    """采样右侧留白区域中位色作为窗口背景底色（兼容浅色/深色模式）。"""
+    _, w, _ = bgr.shape
     sample = bgr[:, max(0, int(w * 0.90)) : w]
     return np.median(sample.reshape(-1, 3), axis=0).astype(np.uint8)
+
+
+def _dominant_color_ratio(bgr_roi: np.ndarray) -> float:
+    """计算 ROI 内最主要单色（按 16 级量化）的像素占比，用于区分纯色气泡卡片与真实图片。"""
+    small = cv2.resize(bgr_roi, (64, 64), interpolation=cv2.INTER_AREA)
+    quant = (small // 16).astype(np.int32)
+    keys = (quant[:, :, 0] << 8) | (quant[:, :, 1] << 4) | quant[:, :, 2]
+    _, counts = np.unique(keys, return_counts=True)
+    return float(counts.max()) / float(keys.size)
 
 
 def detect_chat_images(
@@ -66,14 +75,7 @@ def detect_chat_images(
     min_width: int = 75,
     min_height: int = 75,
 ) -> List[DetectedImageBox]:
-    """从「聊天记录」窗口内容区截图中检测嵌入式图片区域，过滤左侧头像和纯文字行。
-
-    设计思路：
-    1. 估算背景底色并计算绝对色差掩码；
-    2. 通过闭运算连接图片内部纹理，但不过度合并纵向文字行；
-    3. 按位置（排除左侧头像列）、尺寸（>= 75x75）、像素占比与视觉复杂度过滤；
-    4. 结合边缘矩形检测捕获白底文档/PPT 截图。
-    """
+    """从「聊天记录」窗口内容区截图中检测嵌入式图片区域，严格过滤头像、纯文字行和单色文本气泡。"""
     rgb = np.array(image.convert("RGB"))
     bgr = rgb[:, :, ::-1]
     img_h, img_w, _ = bgr.shape
@@ -81,55 +83,54 @@ def detect_chat_images(
     bg = _estimate_bg_color(bgr)
     diff = np.max(np.abs(bgr.astype(np.int16) - bg.astype(np.int16)), axis=2).astype(np.uint8)
 
-    # 非背景像素掩码
-    mask = (diff > 10).astype(np.uint8) * 255
-    # 适度形态学闭运算：填补图片内部细小留白，但不把分散聊天行粘连成大块
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    # 非背景像素掩码：仅使用 3x3 单次闭运算，避免把多行聊天文字粘连成块
+    mask = (diff > 8).astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
 
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    # 左侧头像区域上限（聊天记录窗口中头像一般在左侧 ~14% 内）
     avatar_limit_x = int(img_w * 0.14)
-    # 若图片区域位于窗口顶/底边缘被截断过半，仍可保留供后续滚动帧完整提取
     raw_boxes: List[Tuple[int, int, int, int]] = []
 
     for cnt in contours:
         x, y, w, h = cv2.boundingRect(cnt)
         if w < min_width or h < min_height:
             continue
-        # 排除左侧小头像
-        if x < avatar_limit_x and (x + w) < int(img_w * 0.20) and w <= 68 and h <= 68:
+        # 排除左侧头像列
+        if x < avatar_limit_x and (x + w) < int(img_w * 0.22) and w <= 72 and h <= 72:
             continue
         # 排除占满整个窗口的异常外框
-        if w > int(img_w * 0.92) and h > int(img_h * 0.92):
+        if w > int(img_w * 0.90) and h > int(img_h * 0.90):
             continue
 
         roi_bgr = bgr[y : y + h, x : x + w]
         roi_diff = diff[y : y + h, x : x + w]
-        non_bg_ratio = float(np.count_nonzero(roi_diff > 10)) / float(w * h)
+        non_bg_ratio = float(np.count_nonzero(roi_diff > 8)) / float(w * h)
 
-        # 纯文字气泡外框背景若接近窗口背景，non_bg_ratio 会偏低（< 0.35）；
-        # 但如果是白底截图或浅灰卡片，也检查色彩标准差 / 梯度能量
-        std_val = float(np.mean(np.std(roi_bgr.astype(np.float32), axis=(0, 1))))
+        # 纯文字多行若碰巧边缘连接，中间大量像素仍是窗口背景色
+        if non_bg_ratio < 0.45:
+            continue
+
+        # 过滤单色扁平卡片/气泡（如微信白色/绿色气泡或聊天记录转发摘要卡片：单一底色占 > 84%）
+        dom_ratio = _dominant_color_ratio(roi_bgr)
         gray_roi = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
         edges = cv2.Canny(gray_roi, 60, 160)
         edge_density = float(np.count_nonzero(edges)) / float(w * h)
+        std_val = float(np.mean(np.std(roi_bgr.astype(np.float32), axis=(0, 1))))
 
-        # 过滤掉极单调纯色块（例如空白占位）或极稀疏的孤立文字
-        if non_bg_ratio < 0.32 and std_val < 12.0:
+        if dom_ratio > 0.84 and edge_density < 0.08:
             continue
-        if std_val < 4.0 and edge_density < 0.01:
+        if std_val < 5.0 and edge_density < 0.015:
             continue
 
-        # 如果是横跨很宽但很扁的条状卡片（多半是合并转发卡片/链接卡片或单行文字粘连）
+        # 过滤扁长横条卡片（链接/文件/转发摘要条）
         aspect = w / float(h)
-        if aspect > 4.5 and h < 95:
+        if aspect > 4.2 and h < 100:
             continue
 
         raw_boxes.append((x, y, x + w, y + h))
 
-    # 合并轻微重叠或嵌套的子框
     merged = _merge_overlapping_boxes(raw_boxes)
     merged.sort(key=lambda b: (b[1], b[0]))
     return [DetectedImageBox(bbox=b) for b in merged]

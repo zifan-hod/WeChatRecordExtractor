@@ -147,7 +147,7 @@ def open_latest_chat_record(
     existing_hwnds = {w.hwnd for w in find_chat_record_windows()}
 
     focus_window(main_win.hwnd)
-    time.sleep(0.15)
+    time.sleep(0.06)
     shot = capture_rect(main_win.rect)
     cards = locate_cards_in_image(
         shot,
@@ -166,7 +166,7 @@ def open_latest_chat_record(
 
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        time.sleep(0.15)
+        time.sleep(0.06)
         now_wins = find_chat_record_windows()
         new_wins = [w for w in now_wins if w.hwnd not in existing_hwnds]
         if new_wins:
