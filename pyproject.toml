@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wechat-record-extractor"
+version = "0.1.0"
+description = "Windows WeChat forwarded chat record floating helper: quick-open chat record cards and extract all text & HD images into Markdown + ZIP for cloud drive upload."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "zifan-hod" }]
